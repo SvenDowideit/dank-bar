@@ -1,8 +1,8 @@
 {
   "id": "dankOllamaUsage",
   "name": "Dank Ollama Usage",
-  "description": "Dank bar widget showing Ollama monthly usage credits used against your plan",
-  "version": "1.3.0",
+  "description": "Dank bar widget showing Ollama monthly credits used, balance and refill date",
+  "version": "1.4.0",
   "author": "dank",
   "icon": "widgets",
   "type": "widget",

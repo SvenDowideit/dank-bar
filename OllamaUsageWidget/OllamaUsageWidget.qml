@@ -10,17 +10,18 @@ import qs.Modules.Plugins
 // Dank Ollama Usage bar widget.
 // Single required setting: OLLAMA_API_KEY (sent as the Authorization header).
 //
-// Ollama replaced the old session (5h) / weekly (7d) percentage limits with a
-// monthly pool of usage credits measured in dollars, so this widget now shows
-// spend against the plan's included monthly credits, which is what the API
-// actually reports:
+// Ollama bills cloud usage in dollars against a monthly pool of included usage
+// credits, so this widget reports the balance, not a percentage of an old
+// session/weekly limit:
 //   curl -X POST -H "Authorization: ..." https://ollama.com/api/me
-//     -> { "Plan": "pro" }        Pro=$60, Max=$300, Team=$1000, pay-as-you-go=$0
+//     -> { "Plan": "pro" }
+//   curl -H "Authorization: ..." https://ollama.com/api/balance
+//     -> included.balance_usd / allowance_usd and period.from/until, i.e. the
+//        "Refills to $60 on December 28, 2026" line on ollama.com/dashboard/usage
+//        (period.until is UTC; it is rendered here in the viewer's timezone)
 //   curl -H "Authorization: ..." \
 //        "https://ollama.com/api/usage?range=30d&group_by=model"
-//     -> daily buckets plus per-model groups of usage_usd, so the current
-//        billing period can be summed from the month's reset day.
-// With no reset day configured the widget falls back to a rolling 30 days.
+//     -> daily buckets plus per-model groups, for today / 7 day / per-model detail
 
 PluginComponent {
     id: root
@@ -28,37 +29,34 @@ PluginComponent {
     property string apiKey: pluginData.OLLAMA_API_KEY || ""
     property int updateInterval: pluginData.updateInterval || 300
 
-    // Plan + spend, as reported by /api/me and /api/usage.
+    // Credit balance, as reported by /api/balance, plus the 30 day usage series
+    // used for the per-model breakdown.
     property string planName: ""              // "pro", "max", "team", "" (payg)
-    property real periodSpend: 0              // spend since the period start
-    property int periodRequests: 0
-    property var periodModels: []             // [{name, usd, reqs}] sorted by spend
+    property real allowanceUsd: 0             // monthly credits included with the plan
+    property real remainingUsd: 0             // included credits still available
+    property real purchasedUsd: 0             // top-up credits still available
+    property string periodFrom: ""
+    property string periodUntil: ""           // UTC instant of the next refill
+    property string refillLocal: ""           // the refill instant, rendered in local time
+    property string timeUntilReset: ""
     property real todaySpend: 0
     property real weekSpend: 0
-    property real monthSpend: 0               // rolling 30d, for context
+    property real monthSpend: 0               // rolling 30d
+    property int monthRequests: 0
+    property var topModels: []                // [{name, usd, reqs}] sorted by spend
     property string status: ""
     property int requestsInFlight: 0
-    readonly property bool periodIsRolling: root.monthlyResetDay <= 0 || root.monthlyResetDay > 31
 
-    readonly property real spendCeiling: {
-        var override = parseFloat(pluginData.monthlyCreditUsd) || 0
-        if (override > 0) return override
-        if (!root.planName) return 0
-        var credits = { pro: 60, max: 300, team: 1000 }
-        return credits[root.planName] || 0
-    }
-
-    readonly property real spendPct: root.spendCeiling > 0 ? root.periodSpend / root.spendCeiling * 100 : 0
+    readonly property bool hasBalance: root.allowanceUsd > 0 && root.periodUntil !== ""
+    readonly property real usedUsd: root.allowanceUsd > 0 ? Math.max(0, root.allowanceUsd - root.remainingUsd) : 0
+    readonly property real spendPct: root.allowanceUsd > 0 ? root.usedUsd / root.allowanceUsd * 100 : 0
+    readonly property real totalBalanceUsd: root.remainingUsd + root.purchasedUsd
     readonly property string planDisplay: root.planName === "" ? "Pay as you go" : root.planName.charAt(0).toUpperCase() + root.planName.slice(1)
-
-    property string timeUntilReset: ""
 
     // Peak pricing for the deepseek models: 12:00-18:00 UTC, Monday-Friday.
     // Tracked live so the pill can show a $$ badge and the tooltip can render
     // the window in the user's local time.
     property bool peakPricing: false
-
-    property int monthlyResetDay: parseInt(pluginData.monthlyResetDay) || 0
 
     // Poll the usage API every updateInterval seconds.
     Timer {
@@ -81,7 +79,8 @@ PluginComponent {
         onTriggered: root.peakPricing = root.isPeakPricing()
     }
 
-    // Each poll runs two curls: the account plan, and the 30 day usage series.
+    // Each poll runs three curls: the account plan, the credit balance (which
+    // carries the refill date), and the 30 day usage series.
     Component {
         id: fetchMe
         Process {
@@ -122,6 +121,31 @@ PluginComponent {
     }
 
     Component {
+        id: fetchBalance
+        Process {
+            property string apiKey: ""
+            command: ["curl", "-s", "-H", "Authorization: " + apiKey,
+                      "https://ollama.com/api/balance"]
+            stdout: StdioCollector {
+                id: balanceOut
+                onStreamFinished: root.applyBalance(balanceOut.text)
+            }
+            stderr: SplitParser {
+                onRead: line => {
+                    if (line.trim() !== "")
+                        root.status = "balance error: " + line.trim()
+                }
+            }
+            onExited: exitCode => {
+                if (exitCode !== 0)
+                    root.status = "balance fetch failed (exit " + exitCode + ")"
+                root.requestsInFlight = Math.max(0, root.requestsInFlight - 1)
+                destroy()
+            }
+        }
+    }
+
+    Component {
         id: fetchUsage
         Process {
             property string apiKey: ""
@@ -146,8 +170,36 @@ PluginComponent {
         }
     }
 
-    // Turn the 30 day series into: spend for the current billing period, today,
-    // the last 7 days, and a per-model breakdown for the period.
+    // /api/balance carries the included monthly credits, the top-up balance and
+    // the exact UTC bounds of the current credit period, which is where the
+    // "refills to $60 on <date>" information comes from.
+    function applyBalance(text) {
+        var obj
+        try {
+            obj = JSON.parse(text)
+        } catch (e) {
+            root.status = "balance bad json"
+            return
+        }
+        if (obj.error) {
+            root.status = "api: " + obj.error
+            return
+        }
+        var included = obj.included || {}
+        var period = included.period || {}
+        root.allowanceUsd = included.allowance_usd || 0
+        root.remainingUsd = included.balance_usd || 0
+        root.purchasedUsd = (obj.purchased || {}).balance_usd || 0
+        root.periodFrom = period.from || ""
+        root.periodUntil = period.until || ""
+        root.refillLocal = root.formatLocalTime(root.periodUntil)
+        var refillIn = root.secondsUntil(root.periodUntil)
+        root.timeUntilReset = refillIn < 0 ? "" : root.formatReset(refillIn)
+        root.status = ""
+    }
+
+    // Turn the 30 day series into: today, the last 7 days, and a per-model
+    // breakdown. The billing period itself comes from /api/balance.
     function applyUsage(text) {
         var obj
         try {
@@ -161,22 +213,18 @@ PluginComponent {
             return
         }
         var buckets = obj.buckets || []
-        var periodStart = root.periodStart()
         var byModel = {}
-        var spend = 0
         var reqs = 0
+        root.todaySpend = 0
+        root.weekSpend = 0
+        root.monthSpend = 0
         for (var i = 0; i < buckets.length; i++) {
             var b = buckets[i]
-            if (i === buckets.length - 1) {
+            if (i === buckets.length - 1)
                 root.todaySpend = b.usage_usd || 0
-            }
-            if (i >= buckets.length - 7) {
+            if (i >= buckets.length - 7)
                 root.weekSpend += b.usage_usd || 0
-            }
             root.monthSpend += b.usage_usd || 0
-            if (periodStart && new Date(b.from) < periodStart)
-                continue
-            spend += b.usage_usd || 0
             reqs += b.request_count || 0
             var groups = b.groups || []
             for (var j = 0; j < groups.length; j++) {
@@ -194,25 +242,9 @@ PluginComponent {
         for (var key in byModel)
             list.push(byModel[key])
         list.sort((a, b) => b.usd - a.usd)
-        root.periodSpend = spend
-        root.periodRequests = reqs
-        root.periodModels = list.slice(0, 4)
-        var resetIn = root.secondsUntilReset()
-        root.timeUntilReset = resetIn < 0 ? "" : root.formatReset(resetIn)
+        root.monthRequests = reqs
+        root.topModels = list.slice(0, 4)
         root.status = ""
-    }
-
-    // Start of the current billing period, or null when the reset day is unset
-    // (in which case the widget reports a rolling 30 days instead).
-    function periodStart() {
-        var day = root.monthlyResetDay
-        if (day <= 0 || day > 31)
-            return null
-        var now = new Date()
-        var start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), day))
-        if (start.getTime() > now.getTime())
-            start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, day))
-        return start
     }
 
     function showTooltip(text, globalPos) {
@@ -258,15 +290,23 @@ PluginComponent {
 
     function buildTooltipText() {
         var lines = [];
-        lines.push(root.planDisplay + (root.spendCeiling > 0 ? " ($" + root.spendCeiling.toFixed(0) + "/mo credits)" : ""));
-        lines.push(root.periodIsRolling ? "Last 30 days: $" + root.periodSpend.toFixed(2)
-                                        : "This month: $" + root.periodSpend.toFixed(2) + " of $" + root.spendCeiling.toFixed(2)
-                                          + " (" + root.spendPct.toFixed(1) + "%)");
-        if (!root.periodIsRolling) lines.push("Resets in " + root.timeUntilReset);
+        lines.push(root.planDisplay);
+        if (root.hasBalance) {
+            lines.push("Used: $" + root.usedUsd.toFixed(2) + " of $" + root.allowanceUsd.toFixed(0)
+                       + " (" + root.spendPct.toFixed(1) + "%)");
+            lines.push("Remaining: $" + root.remainingUsd.toFixed(2) + " monthly"
+                       + (root.purchasedUsd > 0 ? " + $" + root.purchasedUsd.toFixed(2) + " purchased" : ""));
+            // The API reports the period bounds in UTC; refillLocal renders the
+            // same instant in the viewer's timezone (with its abbreviation).
+            lines.push("Refills to $" + root.allowanceUsd.toFixed(0) + " on " + root.refillLocal);
+            if (root.timeUntilReset !== "") lines.push("Refill in " + root.timeUntilReset);
+        } else {
+            lines.push("Balance: $" + root.totalBalanceUsd.toFixed(2));
+        }
         lines.push("Today: $" + root.todaySpend.toFixed(2) + "   Last 7d: $" + root.weekSpend.toFixed(2));
-        if (root.periodRequests > 0) lines.push("Requests: " + root.periodRequests);
-        for (var i = 0; i < root.periodModels.length; i++) {
-            var m = root.periodModels[i];
+        if (root.monthRequests > 0) lines.push("30d requests: " + root.monthRequests);
+        for (var i = 0; i < root.topModels.length; i++) {
+            var m = root.topModels[i];
             lines.push("  " + m.name + "  $" + m.usd.toFixed(2) + " (" + m.reqs + " reqs)");
         }
         lines.push(root.peakPricingLine());
@@ -355,30 +395,37 @@ PluginComponent {
         // Still working on the previous poll: don't stack requests.
         if (root.requestsInFlight > 0)
             return
-        root.requestsInFlight = 2
+        root.requestsInFlight = 3
         root.todaySpend = 0
         root.weekSpend = 0
         root.monthSpend = 0
         var p = fetchMe.createObject(root, { apiKey: root.apiKey })
         p.running = true
+        var b = fetchBalance.createObject(root, { apiKey: root.apiKey })
+        b.running = true
         var u = fetchUsage.createObject(root, { apiKey: root.apiKey })
         u.running = true
     }
 
-    // Countdown to the next monthly reset. The API doesn't expose an invoice or
-    // subscription date, so the day-of-month comes from the monthlyResetDay
-    // setting (ollama.com > Settings > Billing), and no countdown is shown when
-    // it is unset. Returns -1 when the reset day is unknown.
-    function secondsUntilReset() {
-        var day = root.monthlyResetDay
-        if (day <= 0 || day > 31)
+    // Render a UTC instant from the API in the viewer's local timezone, with the
+    // zone abbreviation so the date is unambiguous: "28 Dec 2026 13:39 AEST".
+    function formatLocalTime(iso) {
+        if (iso === "")
+            return ""
+        var d = new Date(iso)
+        if (isNaN(d.getTime()))
+            return ""
+        return Qt.formatDateTime(d, "d MMM yyyy HH:mm t")
+    }
+
+    // Seconds until a UTC instant from the API. Returns -1 when it is unusable.
+    function secondsUntil(iso) {
+        if (iso === "")
             return -1
-        var now = new Date()
-        var reset = new Date(now.getFullYear(), now.getMonth(), day)
-        if (reset.getTime() <= now.getTime()) {
-            reset = new Date(now.getFullYear(), now.getMonth() + 1, day)
-        }
-        return Math.max(0, (reset.getTime() - now.getTime()) / 1000)
+        var d = new Date(iso)
+        if (isNaN(d.getTime()))
+            return -1
+        return (d.getTime() - Date.now()) / 1000
     }
 
     function formatReset(sec) {
@@ -391,6 +438,18 @@ PluginComponent {
         if (h >= 1) return h + "h " + m + "m"
         if (m >= 1) return m + "m"
         return "now"
+    }
+
+    // Compact countdown for the bar pill: "13d", "5h", "12m".
+    function formatResetShort(sec) {
+        var s = Math.max(0, Math.ceil(sec))
+        if (isNaN(s)) return ""
+        var d = Math.floor(s / 86400)
+        if (d >= 1) return d + "d"
+        var h = Math.floor((s % 86400) / 3600)
+        if (h >= 1) return h + "h"
+        var m = Math.floor((s % 3600) / 60)
+        return m >= 1 ? m + "m" : "now"
     }
 
     // --- DankBar rendering -------------------------------------------------
@@ -415,7 +474,7 @@ PluginComponent {
                 }
 
                 StyledText {
-                    visible: root.apiKey !== "" && root.spendCeiling > 0
+                    visible: root.apiKey !== "" && root.hasBalance
                     text: root.spendPct.toFixed(1) + "%"
                     font.pixelSize: Theme.fontSizeSmall
                     color: root.spendPct >= 90 ? Theme.error : Theme.primary
@@ -423,16 +482,16 @@ PluginComponent {
                 }
 
                 StyledText {
-                    visible: root.apiKey !== "" && root.spendCeiling === 0
-                    text: "$" + root.periodSpend.toFixed(2)
+                    visible: root.apiKey !== "" && !root.hasBalance
+                    text: "$" + root.totalBalanceUsd.toFixed(2)
                     font.pixelSize: Theme.fontSizeSmall
                     color: Theme.primary
                     anchors.verticalCenter: parent.verticalCenter
                 }
 
                 StyledText {
-                    visible: root.apiKey !== "" && root.spendCeiling > 0 && root.timeUntilReset !== ""
-                    text: root.timeUntilReset
+                    visible: root.apiKey !== "" && root.hasBalance && root.timeUntilReset !== ""
+                    text: root.formatResetShort(root.secondsUntil(root.periodUntil))
                     font.pixelSize: Theme.fontSizeSmall
                     color: Theme.surfaceVariantText
                     anchors.verticalCenter: parent.verticalCenter
@@ -497,7 +556,7 @@ PluginComponent {
                 }
 
                 StyledText {
-                    visible: root.apiKey !== "" && root.spendCeiling > 0
+                    visible: root.apiKey !== "" && root.hasBalance
                     text: root.spendPct.toFixed(0) + "%"
                     font.pixelSize: Theme.fontSizeSmall
                     color: root.spendPct >= 90 ? Theme.error : Theme.primary
@@ -505,16 +564,16 @@ PluginComponent {
                 }
 
                 StyledText {
-                    visible: root.apiKey !== "" && root.spendCeiling === 0
-                    text: "$" + root.periodSpend.toFixed(2)
+                    visible: root.apiKey !== "" && !root.hasBalance
+                    text: "$" + root.totalBalanceUsd.toFixed(2)
                     font.pixelSize: Theme.fontSizeSmall
                     color: Theme.primary
                     anchors.horizontalCenter: parent.horizontalCenter
                 }
 
                 StyledText {
-                    visible: root.apiKey !== "" && root.spendCeiling > 0 && root.timeUntilReset !== ""
-                    text: root.timeUntilReset
+                    visible: root.apiKey !== "" && root.hasBalance && root.timeUntilReset !== ""
+                    text: root.formatResetShort(root.secondsUntil(root.periodUntil))
                     font.pixelSize: Theme.fontSizeSmall
                     color: Theme.surfaceVariantText
                     anchors.horizontalCenter: parent.horizontalCenter
