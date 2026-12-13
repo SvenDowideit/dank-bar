@@ -55,21 +55,15 @@ PluginComponent {
             property string username: ""
             command: ["curl", "-s", "-H", "Authorization: Bearer " + apiKey,
                       "https://swamp-club.com/api/v1/u/" + username + "/card"]
-            stdout: SplitParser {
-                onRead: line => root.cardBuffer += line
-            }
-            stderr: SplitParser {
-                onRead: line => {
-                    if (line.trim() !== "")
-                        root.status = "card err: " + line.trim()
-                }
-            }
-            onExited: exitCode => {
-                if (exitCode !== 0) {
-                    root.status = "card failed (exit " + exitCode + ")"
-                } else {
+            // StdioCollector hands back the whole payload once, instead of
+            // appending line by line (which is O(n^2) and pegs a core).
+            stdout: StdioCollector {
+                id: cardOut
+                onStreamFinished: {
+                    if (cardOut.text === "")
+                        return
                     try {
-                        var obj = JSON.parse(root.cardBuffer)
+                        var obj = JSON.parse(cardOut.text)
                         root.tierName = obj.tierName || ""
                         root.tierOrdinal = obj.ordinal || 0
                         root.tierVisual = obj.tier || 0
@@ -88,7 +82,17 @@ PluginComponent {
                         root.status = "card bad json"
                     }
                 }
-                root.cardBuffer = ""
+            }
+            stderr: SplitParser {
+                onRead: line => {
+                    if (line.trim() !== "")
+                        root.status = "card err: " + line.trim()
+                }
+            }
+            onExited: exitCode => {
+                if (exitCode !== 0)
+                    root.status = "card failed (exit " + exitCode + ")"
+                root.endRequest()
                 destroy()
             }
         }
@@ -101,21 +105,13 @@ PluginComponent {
             property string username: ""
             command: ["curl", "-s", "-H", "Authorization: Bearer " + apiKey,
                       "https://swamp-club.com/api/v1/users/" + username]
-            stdout: SplitParser {
-                onRead: line => root.xpBuffer += line
-            }
-            stderr: SplitParser {
-                onRead: line => {
-                    if (line.trim() !== "")
-                        root.status = "xp err: " + line.trim()
-                }
-            }
-            onExited: exitCode => {
-                if (exitCode !== 0) {
-                    root.status = "xp failed (exit " + exitCode + ")"
-                } else {
+            stdout: StdioCollector {
+                id: xpOut
+                onStreamFinished: {
+                    if (xpOut.text === "")
+                        return
                     try {
-                        var obj = JSON.parse(root.xpBuffer)
+                        var obj = JSON.parse(xpOut.text)
                         if (obj.genesisPass) {
                             root.xp = obj.genesisPass.passXp || 0
                             root.xpIntoCurrent = obj.genesisPass.xpIntoCurrent || 0
@@ -125,7 +121,17 @@ PluginComponent {
                         root.status = "xp bad json"
                     }
                 }
-                root.xpBuffer = ""
+            }
+            stderr: SplitParser {
+                onRead: line => {
+                    if (line.trim() !== "")
+                        root.status = "xp err: " + line.trim()
+                }
+            }
+            onExited: exitCode => {
+                if (exitCode !== 0)
+                    root.status = "xp failed (exit " + exitCode + ")"
+                root.endRequest()
                 destroy()
             }
         }
@@ -138,21 +144,13 @@ PluginComponent {
             property string username: ""
             command: ["curl", "-s", "-H", "Authorization: Bearer " + apiKey,
                       "https://swamp-club.com/api/v1/leaderboard/locate?q=" + username]
-            stdout: SplitParser {
-                onRead: line => root.locateBuffer += line
-            }
-            stderr: SplitParser {
-                onRead: line => {
-                    if (line.trim() !== "")
-                        root.status = "locate err: " + line.trim()
-                }
-            }
-            onExited: exitCode => {
-                if (exitCode !== 0) {
-                    root.status = "locate failed (exit " + exitCode + ")"
-                } else {
+            stdout: StdioCollector {
+                id: locateOut
+                onStreamFinished: {
+                    if (locateOut.text === "")
+                        return
                     try {
-                        var obj = JSON.parse(root.locateBuffer)
+                        var obj = JSON.parse(locateOut.text)
                         if (obj.boards) {
                             if (obj.boards.streaks) {
                                 for (var i = 0; i < obj.boards.streaks.rows.length; i++) {
@@ -177,7 +175,17 @@ PluginComponent {
                         root.status = "locate bad json"
                     }
                 }
-                root.locateBuffer = ""
+            }
+            stderr: SplitParser {
+                onRead: line => {
+                    if (line.trim() !== "")
+                        root.status = "locate err: " + line.trim()
+                }
+            }
+            onExited: exitCode => {
+                if (exitCode !== 0)
+                    root.status = "locate failed (exit " + exitCode + ")"
+                root.endRequest()
                 destroy()
             }
         }
@@ -203,21 +211,13 @@ PluginComponent {
                 var a = ["swamp", "workflow", "search", "--json"]
                 return a.concat(root.swampArgs())
             }
-            stdout: SplitParser {
-                onRead: line => root.workflowsBuffer += line
-            }
-            stderr: SplitParser {
-                onRead: line => {
-                    if (line.trim() !== "")
-                        root.status = "wf err: " + line.trim()
-                }
-            }
-            onExited: exitCode => {
-                if (exitCode !== 0) {
-                    root.status = "wf search failed (exit " + exitCode + ")"
-                } else {
+            stdout: StdioCollector {
+                id: workflowsOut
+                onStreamFinished: {
+                    if (workflowsOut.text === "")
+                        return
                     try {
-                        var obj = JSON.parse(root.workflowsBuffer)
+                        var obj = JSON.parse(workflowsOut.text)
                         if (obj.results) {
                             root.workflows = obj.results
                             for (var i = 0; i < obj.results.length; i++) {
@@ -228,37 +228,58 @@ PluginComponent {
                         root.status = "wf bad json"
                     }
                 }
-                root.workflowsBuffer = ""
+            }
+            stderr: SplitParser {
+                onRead: line => {
+                    if (line.trim() !== "")
+                        root.status = "wf err: " + line.trim()
+                }
+            }
+            onExited: exitCode => {
+                if (exitCode !== 0)
+                    root.status = "wf search failed (exit " + exitCode + ")"
+                root.endRequest()
                 destroy()
             }
         }
     }
 
     Component {
-        id: fetchWorkflowRun
+        id: runFetcher
         Process {
             property string wfName: ""
             command: {
                 var a = ["swamp", "workflow", "history", "get", wfName, "--json"]
                 return a.concat(root.swampArgs())
             }
-            stdout: SplitParser {
-                onRead: line => root.runBuffer += line
+            stdout: StdioCollector {
+                id: runOut
+                onStreamFinished: {
+                    if (runOut.text === "")
+                        return
+                    try {
+                        var obj = JSON.parse(runOut.text)
+                        // Keep only the fields the dialog renders. The full run
+                        // payload is 1-4MB each, so holding all of them would
+                        // park hundreds of MB of JSON in the shell.
+                        var runs = root.workflowRuns
+                        runs[wfName] = {
+                            status: obj.status,
+                            duration: obj.duration,
+                            startedAt: obj.startedAt
+                        }
+                        root.workflowRuns = runs
+                    } catch (e) {}
+                }
             }
             stderr: SplitParser {
                 onRead: line => {}
             }
             onExited: exitCode => {
-                if (exitCode === 0) {
-                    try {
-                        var obj = JSON.parse(root.runBuffer)
-                        var runs = root.workflowRuns
-                        runs[wfName] = obj
-                        root.workflowRuns = runs
-                    } catch (e) {}
-                }
-                root.runBuffer = ""
+                root.activeRuns = Math.max(0, root.activeRuns - 1)
+                root.endRequest()
                 destroy()
+                root.pumpRunQueue()
             }
         }
     }
@@ -278,20 +299,52 @@ PluginComponent {
         }
     }
 
-    property string cardBuffer: ""
-    property string locateBuffer: ""
-    property string xpBuffer: ""
-    property string workflowsBuffer: ""
-    property string runBuffer: ""
+    // Requests still running for the current poll. The poll timer skips a cycle
+    // while a batch is in flight, so subprocesses can no longer pile up faster
+    // than their output is drained.
+    property int inFlight: 0
+    property double batchStartedAt: 0
+    readonly property int batchTimeoutMs: 240000
+
+    function beginRequest() {
+        root.inFlight++
+    }
+
+    function endRequest() {
+        root.inFlight = Math.max(0, root.inFlight - 1)
+    }
+
+    // History fetches are queued so that a repo with hundreds of workflows does
+    // not spawn hundreds of subprocesses (and hold every payload) at once.
+    property var runQueue: []
+    property int maxConcurrentRuns: 6
+    property int activeRuns: 0
 
     function fetchWorkflowRun(wfName) {
-        var p = fetchWorkflowRun.createObject(root, { wfName: wfName })
-        p.running = true
+        if (wfName === "" || root.runQueue.indexOf(wfName) !== -1)
+            return
+        root.runQueue.push(wfName)
+        root.pumpRunQueue()
     }
 
     function fetchWorkflowRunSingle(wfName) {
-        var p = fetchWorkflowRun.createObject(root, { wfName: wfName })
-        p.running = true
+        if (wfName === "")
+            return
+        var at = root.runQueue.indexOf(wfName)
+        if (at !== -1)
+            root.runQueue.splice(at, 1)
+        root.runQueue.unshift(wfName)
+        root.pumpRunQueue()
+    }
+
+    function pumpRunQueue() {
+        while (root.activeRuns < root.maxConcurrentRuns && root.runQueue.length > 0) {
+            var next = root.runQueue.shift()
+            root.activeRuns++
+            root.beginRequest()
+            var p = runFetcher.createObject(root, { wfName: next })
+            p.running = true
+        }
     }
 
     function triggerWorkflow(wfName) {
@@ -709,6 +762,14 @@ PluginComponent {
             root.status = "set username"
             return
         }
+        // Still working on the previous poll: wait rather than stacking batches.
+        if (root.inFlight > 0 && Date.now() - root.batchStartedAt < root.batchTimeoutMs)
+            return
+        // A previous batch is stuck (network hang): abandon it and start fresh.
+        if (root.inFlight > 0)
+            root.inFlight = 0
+        root.batchStartedAt = Date.now()
+        root.inFlight += 4
         var c = fetchCard.createObject(root, { apiKey: root.apiKey, username: root.username })
         c.running = true
         var l = fetchLocate.createObject(root, { apiKey: root.apiKey, username: root.username })
