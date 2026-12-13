@@ -8,16 +8,19 @@ import qs.Widgets
 import qs.Modules.Plugins
 
 // Dank Ollama Usage bar widget.
-// Single config value: OLLAMA_API_KEY (the Authorization header sent to the API).
-// Pulls usage from:
-//   curl -H "Authorization: $OLLAMA_API_KEY" https://ollama.com/api/usage
-// and renders it as a percentage (usage values are fractions of 1.0).
+// Single required setting: OLLAMA_API_KEY (sent as the Authorization header).
 //
-// Supports both plan shapes:
-//   - Legacy Pro/Max: limits.session (5h) + limits.weekly (7d)
-//   - New monthly Pro/Max: limits.monthly (single credit pool). The monthly
-//     reset date is not exposed by the API (activity.period is a rolling
-//     "last_4_weeks" cost window), so no reset countdown is shown for it.
+// Ollama replaced the old session (5h) / weekly (7d) percentage limits with a
+// monthly pool of usage credits measured in dollars, so this widget now shows
+// spend against the plan's included monthly credits, which is what the API
+// actually reports:
+//   curl -X POST -H "Authorization: ..." https://ollama.com/api/me
+//     -> { "Plan": "pro" }        Pro=$60, Max=$300, Team=$1000, pay-as-you-go=$0
+//   curl -H "Authorization: ..." \
+//        "https://ollama.com/api/usage?range=30d&group_by=model"
+//     -> daily buckets plus per-model groups of usage_usd, so the current
+//        billing period can be summed from the month's reset day.
+// With no reset day configured the widget falls back to a rolling 30 days.
 
 PluginComponent {
     id: root
@@ -25,29 +28,37 @@ PluginComponent {
     property string apiKey: pluginData.OLLAMA_API_KEY || ""
     property int updateInterval: pluginData.updateInterval || 300
 
-    property real sessionPct: 0
-    property real weeklyPct: 0
+    // Plan + spend, as reported by /api/me and /api/usage.
+    property string planName: ""              // "pro", "max", "team", "" (payg)
+    property real periodSpend: 0              // spend since the period start
+    property int periodRequests: 0
+    property var periodModels: []             // [{name, usd, reqs}] sorted by spend
+    property real todaySpend: 0
+    property real weekSpend: 0
+    property real monthSpend: 0               // rolling 30d, for context
     property string status: ""
-    property var sessionModels: []
-    property var weeklyModels: []
+    property int requestsInFlight: 0
+    readonly property bool periodIsRolling: root.monthlyResetDay <= 0 || root.monthlyResetDay > 31
+
+    readonly property real spendCeiling: {
+        var override = parseFloat(pluginData.monthlyCreditUsd) || 0
+        if (override > 0) return override
+        if (!root.planName) return 0
+        var credits = { pro: 60, max: 300, team: 1000 }
+        return credits[root.planName] || 0
+    }
+
+    readonly property real spendPct: root.spendCeiling > 0 ? root.periodSpend / root.spendCeiling * 100 : 0
+    readonly property string planDisplay: root.planName === "" ? "Pay as you go" : root.planName.charAt(0).toUpperCase() + root.planName.slice(1)
+
     property string timeUntilReset: ""
-    property string sessionTimeUntilReset: ""
 
     // Peak pricing for the deepseek models: 12:00-18:00 UTC, Monday-Friday.
     // Tracked live so the pill can show a $$ badge and the tooltip can render
     // the window in the user's local time.
     property bool peakPricing: false
 
-    // Plan detection: "legacy" (session + weekly buckets) or "monthly"
-    // (a single monthly bucket). The new monthly Pro/Max plans replace the
-    // old 5h session + 7d weekly windows with a monthly credit pool.
-    property string planType: "legacy"
-    property real monthlyPct: 0
-    property var monthlyModels: []
-    property string activityCost: ""        // activity.cost (last 4 weeks)
-    property string periodStartingAt: ""     // activity.period.starting_at
     property int monthlyResetDay: parseInt(pluginData.monthlyResetDay) || 0
-    property string monthlyTimeUntilReset: ""
 
     // Poll the usage API every updateInterval seconds.
     Timer {
@@ -70,15 +81,55 @@ PluginComponent {
         onTriggered: root.peakPricing = root.isPeakPricing()
     }
 
-    // One-shot curl for a single fetch.
+    // Each poll runs two curls: the account plan, and the 30 day usage series.
     Component {
-        id: fetchProcess
+        id: fetchMe
+        Process {
+            property string apiKey: ""
+            command: ["curl", "-s", "-X", "POST",
+                      "-H", "Authorization: " + apiKey,
+                      "https://ollama.com/api/me"]
+            stdout: StdioCollector {
+                id: meOut
+                onStreamFinished: {
+                    if (meOut.text === "")
+                        return
+                    try {
+                        var obj = JSON.parse(meOut.text)
+                        if (obj.error) {
+                            root.status = "api: " + obj.error
+                            return
+                        }
+                        root.planName = (obj.Plan || "").toLowerCase()
+                    } catch (e) {
+                        root.status = "plan bad json"
+                    }
+                }
+            }
+            stderr: SplitParser {
+                onRead: line => {
+                    if (line.trim() !== "")
+                        root.status = "plan error: " + line.trim()
+                }
+            }
+            onExited: exitCode => {
+                if (exitCode !== 0)
+                    root.status = "plan fetch failed (exit " + exitCode + ")"
+                root.requestsInFlight = Math.max(0, root.requestsInFlight - 1)
+                destroy()
+            }
+        }
+    }
+
+    Component {
+        id: fetchUsage
         Process {
             property string apiKey: ""
             command: ["curl", "-s", "-H", "Authorization: " + apiKey,
-                      "https://ollama.com/api/usage"]
-            stdout: SplitParser {
-                onRead: line => root.buffer += line
+                      "https://ollama.com/api/usage?range=30d&group_by=model"]
+            stdout: StdioCollector {
+                id: usageOut
+                onStreamFinished: root.applyUsage(usageOut.text)
             }
             stderr: SplitParser {
                 onRead: line => {
@@ -87,58 +138,82 @@ PluginComponent {
                 }
             }
             onExited: exitCode => {
-                if (exitCode !== 0) {
-                    root.status = "curl failed (exit " + exitCode + ")"
-                } else {
-                    try {
-                        var obj = JSON.parse(root.buffer)
-                        if (obj.limits) {
-                            var lim = obj.limits
-                            // New monthly plan: a "monthly" bucket replaces the
-                            // legacy session/weekly windows.
-                            if (lim.monthly) {
-                                root.planType = "monthly"
-                                root.monthlyPct = lim.monthly.usage * 100
-                                root.monthlyModels = lim.monthly.models || []
-                            } else {
-                                root.planType = "legacy"
-                            }
-                            // Legacy buckets (read defensively if still present).
-                            if (lim.session) {
-                                root.sessionPct = lim.session.usage * 100
-                                root.sessionModels = lim.session.models || []
-                            }
-                            if (lim.weekly) {
-                                root.weeklyPct = lim.weekly.usage * 100
-                                root.weeklyModels = lim.weekly.models || []
-                            }
-                            // Activity: cost of the last 4 weeks (informational),
-                            // plus the period start, used as a heuristic for the
-                            // monthly reset day when monthlyResetDay is unset.
-                            if (obj.activity) {
-                                root.activityCost = obj.activity.cost || ""
-                                if (obj.activity.period) {
-                                    root.periodStartingAt = obj.activity.period.starting_at || ""
-                                }
-                            }
-                            root.status = ""
-                            root.sessionTimeUntilReset = root.formatReset(root.secondsUntilSessionReset())
-                            root.timeUntilReset = root.formatReset(root.secondsUntilWeeklyReset())
-                            var msec = root.secondsUntilMonthlyReset()
-                            root.monthlyTimeUntilReset = msec < 0 ? "" : root.formatReset(msec)
-                        }
-                    } catch (e) {
-                        root.status = "bad json"
-                    }
-                }
-                root.buffer = ""
-                root.status = root.status
+                if (exitCode !== 0)
+                    root.status = "usage fetch failed (exit " + exitCode + ")"
+                root.requestsInFlight = Math.max(0, root.requestsInFlight - 1)
                 destroy()
             }
         }
     }
 
-    property string buffer: ""
+    // Turn the 30 day series into: spend for the current billing period, today,
+    // the last 7 days, and a per-model breakdown for the period.
+    function applyUsage(text) {
+        var obj
+        try {
+            obj = JSON.parse(text)
+        } catch (e) {
+            root.status = "bad json"
+            return
+        }
+        if (obj.error) {
+            root.status = "api: " + obj.error
+            return
+        }
+        var buckets = obj.buckets || []
+        var periodStart = root.periodStart()
+        var byModel = {}
+        var spend = 0
+        var reqs = 0
+        for (var i = 0; i < buckets.length; i++) {
+            var b = buckets[i]
+            if (i === buckets.length - 1) {
+                root.todaySpend = b.usage_usd || 0
+            }
+            if (i >= buckets.length - 7) {
+                root.weekSpend += b.usage_usd || 0
+            }
+            root.monthSpend += b.usage_usd || 0
+            if (periodStart && new Date(b.from) < periodStart)
+                continue
+            spend += b.usage_usd || 0
+            reqs += b.request_count || 0
+            var groups = b.groups || []
+            for (var j = 0; j < groups.length; j++) {
+                var g = groups[j]
+                var entry = byModel[g.model]
+                if (!entry) {
+                    entry = { name: g.model, usd: 0, reqs: 0 }
+                    byModel[g.model] = entry
+                }
+                entry.usd += g.usage_usd || 0
+                entry.reqs += g.request_count || 0
+            }
+        }
+        var list = []
+        for (var key in byModel)
+            list.push(byModel[key])
+        list.sort((a, b) => b.usd - a.usd)
+        root.periodSpend = spend
+        root.periodRequests = reqs
+        root.periodModels = list.slice(0, 4)
+        var resetIn = root.secondsUntilReset()
+        root.timeUntilReset = resetIn < 0 ? "" : root.formatReset(resetIn)
+        root.status = ""
+    }
+
+    // Start of the current billing period, or null when the reset day is unset
+    // (in which case the widget reports a rolling 30 days instead).
+    function periodStart() {
+        var day = root.monthlyResetDay
+        if (day <= 0 || day > 31)
+            return null
+        var now = new Date()
+        var start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), day))
+        if (start.getTime() > now.getTime())
+            start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, day))
+        return start
+    }
 
     function showTooltip(text, globalPos) {
         tooltipLoader.active = true;
@@ -183,29 +258,18 @@ PluginComponent {
 
     function buildTooltipText() {
         var lines = [];
-        lines.push(root.peakPricingLine());
-        if (root.planType === "monthly") {
-            lines.push("Monthly: " + root.monthlyPct.toFixed(1) + "%");
-            for (var i = 0; i < root.monthlyModels.length; i++) {
-                var m = root.monthlyModels[i];
-                lines.push("  " + m.name + " (" + m.request_count + " reqs)");
-            }
-            if (root.activityCost !== "") lines.push("Activity cost (4wk): $" + parseFloat(root.activityCost).toFixed(2));
-            if (root.monthlyTimeUntilReset !== "") lines.push("Monthly resets in " + root.monthlyTimeUntilReset);
-        } else {
-            lines.push("Session: " + root.sessionPct.toFixed(1) + "%");
-            for (var j = 0; j < root.sessionModels.length; j++) {
-                var sm = root.sessionModels[j];
-                lines.push("  " + sm.name + " (" + sm.request_count + " reqs)");
-            }
-            lines.push("Weekly: " + root.weeklyPct.toFixed(1) + "%");
-            for (var k = 0; k < root.weeklyModels.length; k++) {
-                var wm = root.weeklyModels[k];
-                lines.push("  " + wm.name + " (" + wm.request_count + " reqs)");
-            }
-            lines.push("Session resets in " + root.formatReset(root.secondsUntilSessionReset()));
-            lines.push("Weekly resets in " + root.formatReset(root.secondsUntilWeeklyReset()));
+        lines.push(root.planDisplay + (root.spendCeiling > 0 ? " ($" + root.spendCeiling.toFixed(0) + "/mo credits)" : ""));
+        lines.push(root.periodIsRolling ? "Last 30 days: $" + root.periodSpend.toFixed(2)
+                                        : "This month: $" + root.periodSpend.toFixed(2) + " of $" + root.spendCeiling.toFixed(2)
+                                          + " (" + root.spendPct.toFixed(1) + "%)");
+        if (!root.periodIsRolling) lines.push("Resets in " + root.timeUntilReset);
+        lines.push("Today: $" + root.todaySpend.toFixed(2) + "   Last 7d: $" + root.weekSpend.toFixed(2));
+        if (root.periodRequests > 0) lines.push("Requests: " + root.periodRequests);
+        for (var i = 0; i < root.periodModels.length; i++) {
+            var m = root.periodModels[i];
+            lines.push("  " + m.name + "  $" + m.usd.toFixed(2) + " (" + m.reqs + " reqs)");
         }
+        lines.push(root.peakPricingLine());
         return lines.join("\n");
     }
 
@@ -288,32 +352,27 @@ PluginComponent {
             root.status = "set OLLAMA_API_KEY"
             return
         }
-        var p = fetchProcess.createObject(root, { apiKey: root.apiKey })
+        // Still working on the previous poll: don't stack requests.
+        if (root.requestsInFlight > 0)
+            return
+        root.requestsInFlight = 2
+        root.todaySpend = 0
+        root.weekSpend = 0
+        root.monthSpend = 0
+        var p = fetchMe.createObject(root, { apiKey: root.apiKey })
         p.running = true
+        var u = fetchUsage.createObject(root, { apiKey: root.apiKey })
+        u.running = true
     }
 
-    // Session resets happen at the same wall-clock time for everyone: every
-    // 5h (18000s), aligned to the epoch. Weekly resets every 7d (604800s),
-    // anchored 4 days into the week cycle. So both can be computed exactly.
-    function secondsUntilSessionReset() {
-        var epoch = Math.floor(Date.now() / 1000)
-        return 18000 - (epoch % 18000)
-    }
-
-    function secondsUntilWeeklyReset() {
-        var epoch = Math.floor(Date.now() / 1000)
-        return 604800 - (((epoch - 4 * 86400) % 604800 + 604800) % 604800)
-    }
-
-    // Monthly reset countdown. The API doesn't expose the reset date, so the
-    // day-of-month comes from the optional monthlyResetDay setting, falling
-    // back to the day-of-month of activity.period.starting_at (a heuristic —
-    // that field is a rolling "last_4_weeks" window, so it's only correct if
-    // it happens to be billing-anchored). Returns -1 when no day is known.
-    function secondsUntilMonthlyReset() {
+    // Countdown to the next monthly reset. The API doesn't expose an invoice or
+    // subscription date, so the day-of-month comes from the monthlyResetDay
+    // setting (ollama.com > Settings > Billing), and no countdown is shown when
+    // it is unset. Returns -1 when the reset day is unknown.
+    function secondsUntilReset() {
         var day = root.monthlyResetDay
-        if (day <= 0 || day > 31) day = root.derivedResetDay()
-        if (day <= 0 || day > 31) return -1
+        if (day <= 0 || day > 31)
+            return -1
         var now = new Date()
         var reset = new Date(now.getFullYear(), now.getMonth(), day)
         if (reset.getTime() <= now.getTime()) {
@@ -322,17 +381,9 @@ PluginComponent {
         return Math.max(0, (reset.getTime() - now.getTime()) / 1000)
     }
 
-    // Day-of-month of activity.period.starting_at (UTC), used as a fallback
-    // when monthlyResetDay is unset. Returns 0 when unavailable.
-    function derivedResetDay() {
-        if (root.periodStartingAt === "") return 0
-        var d = new Date(root.periodStartingAt)
-        if (isNaN(d.getTime())) return 0
-        return d.getUTCDate()
-    }
-
     function formatReset(sec) {
         var s = Math.max(0, Math.ceil(sec))
+        if (isNaN(s)) return ""
         var d = Math.floor(s / 86400)
         var h = Math.floor((s % 86400) / 3600)
         var m = Math.floor((s % 3600) / 60)
@@ -364,41 +415,24 @@ PluginComponent {
                 }
 
                 StyledText {
-                    visible: root.apiKey !== "" && root.planType === "legacy"
-                    text: root.sessionPct.toFixed(1) + "%"
+                    visible: root.apiKey !== "" && root.spendCeiling > 0
+                    text: root.spendPct.toFixed(1) + "%"
+                    font.pixelSize: Theme.fontSizeSmall
+                    color: root.spendPct >= 90 ? Theme.error : Theme.primary
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+
+                StyledText {
+                    visible: root.apiKey !== "" && root.spendCeiling === 0
+                    text: "$" + root.periodSpend.toFixed(2)
                     font.pixelSize: Theme.fontSizeSmall
                     color: Theme.primary
                     anchors.verticalCenter: parent.verticalCenter
                 }
 
                 StyledText {
-                    visible: root.apiKey !== "" && root.planType === "monthly"
-                    text: root.monthlyPct.toFixed(1) + "%"
-                    font.pixelSize: Theme.fontSizeSmall
-                    color: Theme.primary
-                    anchors.verticalCenter: parent.verticalCenter
-                }
-
-                StyledText {
-                    visible: root.apiKey !== "" && root.planType === "monthly" && root.monthlyTimeUntilReset !== ""
-                    text: root.monthlyTimeUntilReset
-                    font.pixelSize: Theme.fontSizeSmall
-                    color: Theme.surfaceVariantText
-                    anchors.verticalCenter: parent.verticalCenter
-                }
-
-                StyledText {
-                    visible: root.apiKey !== "" && root.planType === "legacy"
-                    text: root.weeklyPct.toFixed(1) + "%"
-                    font.pixelSize: Theme.fontSizeSmall
-                    color: Theme.surfaceText
-                    anchors.verticalCenter: parent.verticalCenter
-                }
-
-                StyledText {
-                    visible: root.apiKey !== "" && root.planType === "legacy" && root.sessionTimeUntilReset !== "" &&
-                             root.sessionTimeUntilReset !== "reset" && root.sessionTimeUntilReset !== "now"
-                    text: root.sessionTimeUntilReset
+                    visible: root.apiKey !== "" && root.spendCeiling > 0 && root.timeUntilReset !== ""
+                    text: root.timeUntilReset
                     font.pixelSize: Theme.fontSizeSmall
                     color: Theme.surfaceVariantText
                     anchors.verticalCenter: parent.verticalCenter
@@ -463,41 +497,24 @@ PluginComponent {
                 }
 
                 StyledText {
-                    visible: root.apiKey !== "" && root.planType === "legacy"
-                    text: root.sessionPct.toFixed(1) + "%"
+                    visible: root.apiKey !== "" && root.spendCeiling > 0
+                    text: root.spendPct.toFixed(0) + "%"
+                    font.pixelSize: Theme.fontSizeSmall
+                    color: root.spendPct >= 90 ? Theme.error : Theme.primary
+                    anchors.horizontalCenter: parent.horizontalCenter
+                }
+
+                StyledText {
+                    visible: root.apiKey !== "" && root.spendCeiling === 0
+                    text: "$" + root.periodSpend.toFixed(2)
                     font.pixelSize: Theme.fontSizeSmall
                     color: Theme.primary
                     anchors.horizontalCenter: parent.horizontalCenter
                 }
 
                 StyledText {
-                    visible: root.apiKey !== "" && root.planType === "monthly"
-                    text: root.monthlyPct.toFixed(1) + "%"
-                    font.pixelSize: Theme.fontSizeSmall
-                    color: Theme.primary
-                    anchors.horizontalCenter: parent.horizontalCenter
-                }
-
-                StyledText {
-                    visible: root.apiKey !== "" && root.planType === "monthly" && root.monthlyTimeUntilReset !== ""
-                    text: root.monthlyTimeUntilReset
-                    font.pixelSize: Theme.fontSizeSmall
-                    color: Theme.surfaceVariantText
-                    anchors.horizontalCenter: parent.horizontalCenter
-                }
-
-                StyledText {
-                    visible: root.apiKey !== "" && root.planType === "legacy"
-                    text: root.weeklyPct.toFixed(1) + "%"
-                    font.pixelSize: Theme.fontSizeSmall
-                    color: Theme.surfaceText
-                    anchors.horizontalCenter: parent.horizontalCenter
-                }
-
-                StyledText {
-                    visible: root.apiKey !== "" && root.planType === "legacy" && root.sessionTimeUntilReset !== "" &&
-                             root.sessionTimeUntilReset !== "reset" && root.sessionTimeUntilReset !== "now"
-                    text: root.sessionTimeUntilReset
+                    visible: root.apiKey !== "" && root.spendCeiling > 0 && root.timeUntilReset !== ""
+                    text: root.timeUntilReset
                     font.pixelSize: Theme.fontSizeSmall
                     color: Theme.surfaceVariantText
                     anchors.horizontalCenter: parent.horizontalCenter

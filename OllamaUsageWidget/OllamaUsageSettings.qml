@@ -17,7 +17,7 @@ PluginSettings {
 
     StyledText {
         width: parent.width
-        text: "Shows Ollama session & weekly usage percentages. Set your API key below."
+        text: "Shows monthly usage credits used against your plan's included amount."
         font.pixelSize: Theme.fontSizeSmall
         color: Theme.surfaceVariantText
         wrapMode: Text.WordWrap
@@ -26,7 +26,7 @@ PluginSettings {
     StringSetting {
         settingKey: "OLLAMA_API_KEY"
         label: "OLLAMA_API_KEY"
-        description: "Authorization header value sent to https://ollama.com/api/usage"
+        description: "Authorization header value sent to https://ollama.com/api/me and /api/usage"
         placeholder: "sk-..."
         defaultValue: ""
     }
@@ -44,10 +44,20 @@ PluginSettings {
     SliderSetting {
         settingKey: "monthlyResetDay"
         label: "Monthly reset day (optional)"
-        description: "Day of month your monthly usage resets (see ollama.com Settings > Billing). 0 = guess from the API's activity period."
+        description: "Day of month your included usage resets (see ollama.com > Settings > Billing, it matches your subscription start day). 0 = report a rolling 30 days instead."
         defaultValue: 0
         minimum: 0
         maximum: 31
         unit: "day"
+    }
+
+    SliderSetting {
+        settingKey: "monthlyCreditUsd"
+        label: "Included credits override (USD, optional)"
+        description: "Defaults to the plan's published credits: Pro $60, Max $300, Team $1000. Set this if your plan differs."
+        defaultValue: 0
+        minimum: 0
+        maximum: 1000
+        unit: "USD"
     }
 }
